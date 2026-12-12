@@ -103,6 +103,9 @@ jobs:
         run: bun run ${{ matrix.script }}
       - name: Require exact installers and update metadata
         run: node scripts/verify-artifacts.cjs ${{ matrix.platform }}
+      - name: Verify Windows installer and app signatures against the certified publisher
+        if: matrix.platform == 'win32'
+        run: node scripts/verify-windows-signature.cjs
       - name: Upload signed build to private workflow artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
