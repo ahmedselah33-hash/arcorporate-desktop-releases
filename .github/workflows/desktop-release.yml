@@ -1,0 +1,142 @@
+name: AR Corporate Desktop Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Desktop version from electron/package.json (for example 1.0.0)"
+        required: true
+        type: string
+      confirmation:
+        description: "Type RELEASE to create a public desktop release"
+        required: true
+        type: string
+      source_sha:
+        description: "Exact 40-character commit from the private AR Corporate source repository"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
+  DESKTOP_REPOSITORY_NAME: ${{ github.event.repository.name }}
+  DESKTOP_RELEASE_VERSION: ${{ inputs.version }}
+
+jobs:
+  validate:
+    name: Require explicit release approval
+    runs-on: ubuntu-latest
+    outputs:
+      approved: ${{ steps.approval.outputs.approved }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - id: approval
+        env:
+          CONFIRMATION: ${{ inputs.confirmation }}
+          VERSION: ${{ inputs.version }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          node electron/scripts/validate-release-request.cjs
+          echo "approved=true" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Signed ${{ matrix.platform }} installers
+    needs: validate
+    if: needs.validate.outputs.approved == 'true'
+    environment: desktop-production
+    env:
+      WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+      WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+      WIN_PUBLISHER_NAME: ${{ vars.WIN_PUBLISHER_NAME }}
+      CSC_LINK: ${{ secrets.CSC_LINK }}
+      CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+      APPLE_API_KEY_ISSUER: ${{ secrets.APPLE_API_KEY_ISSUER }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win32
+            script: build:win
+            artifact: desktop-windows
+          - os: macos-latest
+            platform: darwin
+            script: build:mac
+            artifact: desktop-macos
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: source/electron
+        shell: bash
+    steps:
+      - name: Require environment-scoped private source access
+        working-directory: .
+        env:
+          SOURCE_READ_TOKEN: ${{ secrets.DESKTOP_SOURCE_READ_TOKEN }}
+        run: |
+          if [[ -z "$SOURCE_READ_TOKEN" ]]; then echo "Missing protected private-source read credential"; exit 1; fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ahmedselah33-hash/arcorporate-finance
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.DESKTOP_SOURCE_READ_TOKEN }}
+          persist-credentials: false
+          path: source
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+      - name: Install locked desktop dependencies
+        run: bun install --frozen-lockfile
+      - name: Require complete signing settings without exposing secrets
+        run: node scripts/assert-release-env.cjs ${{ matrix.platform }}
+      - name: Test desktop release source
+        run: bun run check && bun run test
+      - name: Build signed installers and update metadata
+        run: bun run ${{ matrix.script }}
+      - name: Require exact installers and update metadata
+        run: node scripts/verify-artifacts.cjs ${{ matrix.platform }}
+      - name: Upload signed build to private workflow artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            source/electron/release/AR-Corporate*
+            source/electron/release/latest*.yml
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish approved GitHub desktop release
+    needs: [validate, build]
+    if: needs.validate.outputs.approved == 'true'
+    environment: desktop-production
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Collect both signed builds
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: desktop-*
+          path: release-assets
+          merge-multiple: true
+      - name: Publish installers and secure update feed
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: desktop-v${{ inputs.version }}
+          name: AR Corporate Desktop ${{ inputs.version }}
+          target_commitish: ${{ github.sha }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          overwrite_files: false
+          files: release-assets/*
